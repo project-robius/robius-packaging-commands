@@ -300,10 +300,11 @@ fn before_each_package_macos<P: AsRef<Path>>(
 ) -> std::io::Result<()> {
     assert!(host_os == "macos", "'app' and 'dmg' packages can only be created on macOS.");
 
+    // Newer Makepad versions read `MAKEPAD_BUILD`, older ones read `MAKEPAD`.
     let extra_envs = if is_makepad_app() {
-        Some(("MAKEPAD", "apple_bundle")).into_iter()
+        vec![("MAKEPAD", "apple_bundle"), ("MAKEPAD_BUILD", "apple_bundle")].into_iter()
     } else {
-        None.into_iter()
+        Vec::new().into_iter()
     };
 
     cargo_build(
