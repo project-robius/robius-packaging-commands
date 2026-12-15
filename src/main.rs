@@ -44,6 +44,11 @@
 //!   * If neither `--force-makepad` nor `--force-no-makepad` is set, then the program will
 //!     automatically detect whether the app is a Makepad app by checking if the `makepad-widgets` crate
 //!     is a dependency of the app's main crate.
+//! * `--precompile-metal-shaders`: (macOS `app`/`dmg` of a Makepad app) ships the app's Metal shaders
+//!   precompiled, so its first launch doesn't compile them. It needs Xcode's Metal toolchain
+//!   (`xcodebuild -downloadComponent MetalToolchain`), and without it the package has none.
+//!   The app's packager config must list
+//!   `{ src = "./dist/resources/makepad_metal_shaders", target = "makepad_metal_shaders" }` as a resource.
 //! * `--host_os=<os>`: Overrides the host OS that is detected by the program. This is useful for testing
 //!   the program on a different OS than the one that cargo-packager is running on.
 //!
@@ -78,6 +83,7 @@ fn main() -> std::io::Result<()> {
     let mut image: Option<String> = None;
     let mut run_secs: u32 = 10;
     let mut host_mode = false;
+    let mut precompile_metal_shaders = false;
 
     let mut args = std::env::args();
     // Skip argv[0] so a program path can't be mistaken for a mode.
@@ -118,6 +124,9 @@ fn main() -> std::io::Result<()> {
         else if arg == "--host" {
             host_mode = true;
         }
+        else if arg == "--precompile-metal-shaders" {
+            precompile_metal_shaders = true;
+        }
         else if arg == "--force-makepad" {
             FORCE_MAKEPAD.set(true)
                 .and(IS_MAKEPAD_APP.set(true))
@@ -150,6 +159,7 @@ fn main() -> std::io::Result<()> {
             built_binary_path(host_os, &path_to_binary.expect("Missing required argument '--path-to-binary'")),
             &extra_deb_deps,
             &extra_optional_prefixes,
+            precompile_metal_shaders,
         ),
         (false, false, true) => verify_deb::verify_deb(&verify_deb::VerifyDebArgs {
             deb_path: deb_path.expect("Missing required argument '--deb <path-to-deb>'"),
@@ -221,6 +231,7 @@ fn before_each_package<P: AsRef<Path>>(
     path_to_binary: P,
     extra_deb_deps: &[String],
     extra_optional_prefixes: &[String],
+    precompile_metal_shaders: bool,
 ) -> std::io::Result<()> {
     // The `CARGO_PACKAGER_FORMAT` environment variable is required.
     let format = std::env::var("CARGO_PACKAGER_FORMAT")
@@ -278,6 +289,9 @@ fn before_each_package<P: AsRef<Path>>(
     // If this is a Makepad app, copy Makepad-specific resources
     if treat_as_makepad_app() {
         copy_makepad_resources(&dist_resources_dir, path_to_binary.as_ref())?;
+        if precompile_metal_shaders && matches!(package_format, "app" | "dmg") {
+            precompile_makepad_metal_shaders(path_to_binary.as_ref(), &dist_resources_dir)?;
+        }
     }
     println!("All resources copied successfully to: {}", dist_resources_dir.display());
     println!("  --> Done!");

@@ -1,4 +1,12 @@
-use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{atomic::{AtomicUsize, Ordering}, OnceLock},
+    time::{Duration, Instant},
+};
 
 use cargo_metadata::MetadataCommand;
 
@@ -218,6 +226,130 @@ fn copy_resources_filtered(
         Ok(())
     }
     walk(source, source, destination, keep)
+}
+
+/// How long the app may take to write out its shaders before it's stopped.
+const COLLECT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// `--precompile-metal-shaders`: runs the built app once, hidden, in Makepad's collect mode to
+/// write out every shader it applies, then compiles each into
+/// `dist/resources/makepad_metal_shaders/<key>.metallib`, which the app loads instead of compiling.
+/// Whatever goes wrong only leaves shaders out, and those compile at launch as before.
+pub(crate) fn precompile_makepad_metal_shaders(binary: &Path, dist_resources_dir: &Path) -> std::io::Result<()> {
+    let out_dir = dist_resources_dir.join("makepad_metal_shaders");
+    // the packager config lists it, so it must exist even when nothing gets precompiled
+    fs::create_dir_all(&out_dir)?;
+    let toolchain = Command::new("xcrun").args(["-sdk", "macosx", "metal", "--version"]).output();
+    if !toolchain.is_ok_and(|o| o.status.success()) {
+        println!("Warning: Xcode's Metal toolchain isn't installed (`xcodebuild -downloadComponent MetalToolchain`), so no shaders are precompiled.");
+        return Ok(());
+    }
+    let work = std::env::temp_dir().join(format!("robius-metal-shaders-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let result = collect_and_compile_metal_shaders(binary, dist_resources_dir, &work, &out_dir);
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+fn collect_and_compile_metal_shaders(binary: &Path, dist_resources_dir: &Path, work: &Path, out_dir: &Path) -> std::io::Result<()> {
+    // The binary runs in a bundle like the packaged app's, so it finds its resources the same way,
+    // under an identifier of its own so this run doesn't fill the app's own shader cache.
+    let contents = work.join("Collect.app").join("Contents");
+    let resources = contents.join("Resources");
+    fs::create_dir_all(contents.join("MacOS"))?;
+    fs::create_dir_all(&resources)?;
+    let app_binary = contents.join("MacOS").join(binary.file_name().unwrap_or(OsStr::new("app")));
+    fs::copy(binary, &app_binary)?;
+    fs::write(contents.join("Info.plist"), format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+         <key>CFBundleIdentifier</key><string>rs.robius.packaging.shader-collect</string>\
+         <key>CFBundleExecutable</key><string>{}</string>\
+         <key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
+        app_binary.file_name().unwrap_or_default().to_string_lossy(),
+    ))?;
+    for entry in fs::read_dir(dist_resources_dir)? {
+        let entry = entry?;
+        if entry.file_name() != "makepad_metal_shaders" {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(entry.path(), resources.join(entry.file_name()))?;
+            #[cfg(not(unix))]
+            crate::copy_recursively(entry.path(), resources.join(entry.file_name()))?;
+        }
+    }
+
+    println!("Collecting the app's Metal shaders...");
+    let sources = work.join("msl");
+    fs::create_dir_all(&sources)?;
+    let log = work.join("collect.log");
+    let mut child = Command::new(&app_binary)
+        .current_dir(work)
+        // a home of its own, so the app doesn't open (or change) anyone's data while it runs
+        .env("HOME", work.join("home"))
+        .env("MAKEPAD_RUN", "collect-web")
+        .env("MAKEPAD_COLLECT", work.join("collect"))
+        .env("MAKEPAD_HIDE_WINDOWS", "1")
+        .env("MAKEPAD_HAL_BACKEND", "metal")
+        .env("MAKEPAD_MUTE", "1")
+        .env("MAKEPAD_METAL_SHADERS_OUT", &sources)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log)?)
+        .spawn()?;
+    let started = Instant::now();
+    while child.try_wait()?.is_none() {
+        if started.elapsed() > COLLECT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            println!("Warning: the app didn't finish writing out its shaders within {} s, so only what it wrote gets precompiled.", COLLECT_TIMEOUT.as_secs());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let shaders: Vec<PathBuf> = fs::read_dir(&sources)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension() == Some(OsStr::new("metal")))
+        .collect();
+    if shaders.is_empty() {
+        let log = fs::read_to_string(&log).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(10).collect();
+        println!("Warning: the app wrote out no Metal shaders (its Makepad may not support precompiling them), so none are precompiled. The end of its log:");
+        for line in tail.into_iter().rev() {
+            println!("    {line}");
+        }
+        return Ok(());
+    }
+
+    // Built for the app's minimum macOS, so every Mac it runs on can load them.
+    let min_macos = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".into());
+    let air_dir = work.join("air");
+    fs::create_dir_all(&air_dir)?;
+    let next = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(source) = shaders.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let key = source.file_stem().unwrap_or_default();
+                    let air = air_dir.join(key).with_extension("air");
+                    let compiled = Command::new("xcrun")
+                        .args(["-sdk", "macosx", "metal", "-c", "-ffast-math"])
+                        .arg(format!("-mmacosx-version-min={min_macos}"))
+                        .arg(source).arg("-o").arg(&air)
+                        .output().is_ok_and(|o| o.status.success())
+                        && Command::new("xcrun")
+                            .args(["-sdk", "macosx", "metallib"])
+                            .arg(&air).arg("-o").arg(out_dir.join(key).with_extension("metallib"))
+                            .output().is_ok_and(|o| o.status.success());
+                    if !compiled {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner();
+    println!("Precompiled {} of {} Metal shaders into {}", shaders.len() - failed, shaders.len(), out_dir.display());
+    Ok(())
 }
 
 #[cfg(test)]

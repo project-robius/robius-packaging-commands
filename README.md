@@ -183,6 +183,19 @@ This program runs in two modes, one for each kind of before-packaging step in ca
 > Note it only sees code paths a short boot exercises, so a pass means the
 > startup-critical deps are there, not that the list is provably complete.
 
+> [!TIP]
+> A Makepad app can ship its Metal shaders precompiled on macOS, so its first launch after an
+> install or update doesn't spend seconds compiling them. It's opt-in: add
+> `--precompile-metal-shaders` to the `before-each-package-command`, and this resource:
+> ```toml
+> { src = "./dist/resources/makepad_metal_shaders", target = "makepad_metal_shaders" },
+> ```
+> For `app` and `dmg` packages, it runs the built app once, hidden and with an empty home
+> directory, in Makepad's collect mode to write out its shaders, then compiles them with Xcode's
+> Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`) for `$MACOSX_DEPLOYMENT_TARGET`
+> (11.0 when unset). Without the toolchain, or with a Makepad that can't write out its shaders,
+> the package is built without them and the app compiles them at launch, as before.
+
 This program uses the `CARGO_PACKAGER_FORMAT` environment variable to determine
 which specific build commands and configuration options should be used.
 
